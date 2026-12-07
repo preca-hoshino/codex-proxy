@@ -14,7 +14,11 @@ cleanup() {
     docker logs "$APP_NAME" 2>&1 || true
   fi
   docker rm -f "$APP_NAME" >/dev/null 2>&1 || true
-  rm -rf "$WORKDIR"
+  if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    sudo rm -rf "$WORKDIR"
+  else
+    rm -rf "$WORKDIR"
+  fi
 }
 trap cleanup EXIT
 
