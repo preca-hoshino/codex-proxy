@@ -323,25 +323,57 @@ impl<'a> FormatFields<'a> for LogFields {
     }
 }
 
-pub async fn forward(mut receiver: broadcast::Receiver<String>) {
+pub async fn forward(
+    mut receiver: broadcast::Receiver<String>,
+    events: Option<std::sync::Arc<crate::proxy::events::EventBus>>,
+) {
     loop {
         match receiver.recv().await {
             Ok(message) if message.starts_with("[METRICS]") => {
                 tracing::info!(target: "metrics", "{message}");
+                if let Some(bus) = &events {
+                    bus.push_log("info", "METRICS", &message);
+                }
             }
             Ok(message) if message.starts_with("[QUOTA]") => {
                 tracing::info!(target: "quota", "{message}");
+                if let Some(bus) = &events {
+                    bus.push_log("info", "QUOTA", &message);
+                }
             }
             Ok(message) if message.starts_with("Quota refresh:") => {
                 tracing::warn!(target: "quota", "{message}");
+                if let Some(bus) = &events {
+                    bus.push_log("warn", "QUOTA", &message);
+                }
             }
             Ok(message) if message.starts_with("[REJECTED]") => {
                 tracing::warn!(target: "proxy", "{message}");
+                if let Some(bus) = &events {
+                    bus.push_log("warn", "REJECTED", &message);
+                }
             }
             Ok(message) if message == "Upstream rejected an account; trying another" => {
                 tracing::warn!(target: "proxy", "{message}");
+                if let Some(bus) = &events {
+                    bus.push_log("warn", "PROXY", &message);
+                }
             }
-            Ok(message) => tracing::info!(target: "proxy", "{message}"),
+            Ok(message) => {
+                tracing::info!(target: "proxy", "{message}");
+                if let Some(bus) = &events {
+                    let category = if message.starts_with("[AUTH]") {
+                        "AUTH"
+                    } else if message.starts_with("[ACCOUNT]") {
+                        "ACCOUNT"
+                    } else if message.starts_with("[CONFIG]") {
+                        "CONFIG"
+                    } else {
+                        "PROXY"
+                    };
+                    bus.push_log("info", category, &message);
+                }
+            }
             Err(broadcast::error::RecvError::Lagged(count)) => {
                 tracing::warn!("Skipped {count} log messages");
             }

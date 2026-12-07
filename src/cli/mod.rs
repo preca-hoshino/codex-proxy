@@ -36,6 +36,9 @@ pub enum Command {
         /// Override whether secrets are redacted in debug wire logs (true or false)
         #[arg(long)]
         log_redact_secrets: Option<bool>,
+        /// Override whether the built-in Web management console is enabled (true or false)
+        #[arg(long)]
+        enable_web: Option<bool>,
     },
     /// Manage local accounts (stop a running instance first)
     Account {

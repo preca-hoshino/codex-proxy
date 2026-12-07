@@ -89,7 +89,8 @@ fn validation_error(state: &AppState, route: &'static str, message: &str) -> Res
     error(StatusCode::BAD_REQUEST, message)
 }
 fn authorized(headers: &HeaderMap, state: &AppState) -> bool {
-    match &state.config.server.api_key {
+    let config = state.config.load();
+    match &config.server.api_key {
         None => true,
         Some(key) => headers
             .get(header::AUTHORIZATION)
@@ -180,7 +181,11 @@ fn add_automatic_cache_key(body: &mut Value, headers: &HeaderMap, enabled: bool)
     body["prompt_cache_key"] = format!("codex-proxy-{:x}", hasher.finalize()).into();
 }
 pub(super) async fn health() -> Json<Value> {
-    Json(json!({"status":"ok"}))
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": env!("CODEX_PROXY_GIT_COMMIT"),
+    }))
 }
 pub(super) async fn models(
     State(s): State<Arc<AppState>>,
@@ -309,10 +314,12 @@ async fn open_upstream(
     s: &AppState,
     body: Value,
     wire_id: u64,
+    route: &'static str,
 ) -> Result<(crate::upstream::http::UpstreamEvents, Vec<String>, Account), UpstreamOpenError> {
     let mut tried = Vec::new();
-    let timeout = Duration::from_millis(s.config.retry.timeout_ms);
-    for attempt_number in 1..=s.config.retry.max_attempts {
+    let config = s.config.load();
+    let timeout = Duration::from_millis(config.retry.timeout_ms);
+    for attempt_number in 1..=config.retry.max_attempts {
         let a = match s.accounts.select(&tried).await {
             Ok(a) => a,
             Err(_) => break,
@@ -326,22 +333,23 @@ async fn open_upstream(
         let model = account_body
             .get("model")
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         let reasoning_effort = account_body
             .pointer("/reasoning/effort")
             .and_then(Value::as_str)
             .unwrap_or("default");
         let _ = s.logs.send(format!(
             "Sending request to Codex upstream model={model:?} reasoning_effort={reasoning_effort:?} account={:?} transport={} attempt={attempt_number} max_attempts={}",
-            a.email, s.config.server.upstream_transport, s.config.retry.max_attempts
+            a.email, config.server.upstream_transport, config.retry.max_attempts
         ));
         #[cfg(test)]
         let endpoint = s.test_upstream_url.as_deref();
         #[cfg(not(test))]
         let endpoint: Option<&str> = None;
-        let redact = s.config.server.log_redact_secrets;
+        let redact = config.server.log_redact_secrets;
         let attempt = tokio::time::timeout(timeout, async {
-            if s.config.server.upstream_transport == "http" {
+            if config.server.upstream_transport == "http" {
                 let result = if let Some(url) = endpoint {
                     crate::upstream::http::connect_to(
                         url,
@@ -371,7 +379,7 @@ async fn open_upstream(
                         url,
                         &a.access_token,
                         Some(&a.id),
-                        s.config.server.proxy.as_deref(),
+                        config.server.proxy.as_deref(),
                         account_body.get("prompt_cache_key").and_then(Value::as_str),
                         wire_id,
                         redact,
@@ -381,7 +389,7 @@ async fn open_upstream(
                     crate::upstream::connect(
                         &a.access_token,
                         Some(&a.id),
-                        s.config.server.proxy.as_deref(),
+                        config.server.proxy.as_deref(),
                         account_body.get("prompt_cache_key").and_then(Value::as_str),
                         wire_id,
                         redact,
@@ -427,8 +435,9 @@ async fn open_upstream(
                 s.refresh_account_quota_now(a.id.clone());
                 let _ = s
                     .accounts
-                    .cooldown(&a.id, s.config.rotation.cooldown_ms.div_ceil(1000))
+                    .cooldown(&a.id, config.rotation.cooldown_ms.div_ceil(1000))
                     .await;
+                s.events.emit_flash(&a.id, &a.email, "error", &model, route);
                 let _ = s
                     .logs
                     .send("Upstream rejected an account; trying another".into());
@@ -442,6 +451,7 @@ async fn open_upstream(
             }
             _ => {
                 s.refresh_account_quota_now(a.id.clone());
+                s.events.emit_flash(&a.id, &a.email, "error", &model, route);
                 return Err("Upstream connection failed".into());
             }
         };
@@ -493,8 +503,9 @@ async fn open_upstream(
             s.refresh_account_quota_now(a.id.clone());
             let _ = s
                 .accounts
-                .cooldown(&a.id, s.config.rotation.cooldown_ms.div_ceil(1000))
+                .cooldown(&a.id, config.rotation.cooldown_ms.div_ceil(1000))
                 .await;
+            s.events.emit_flash(&a.id, &a.email, "error", &model, route);
             let _ = s
                 .logs
                 .send("Upstream rejected an account; trying another".into());
@@ -513,8 +524,10 @@ async fn open_upstream(
             Some("error" | "response.failed")
         ) {
             s.refresh_account_quota_now(a.id.clone());
+            s.events.emit_flash(&a.id, &a.email, "error", &model, route);
             return Err("Upstream response failed".into());
         }
+        s.events.emit_flash(&a.id, &a.email, "ok", &model, route);
         tracing::debug!(target: "proxy", "Connected upstream");
         return Ok((ws, buffered, a));
     }
@@ -545,10 +558,11 @@ pub(super) async fn chat(
         Ok(b) => b,
         Err(e) => return validation_error(&s, "chat", &e),
     };
+    let config = s.config.load();
     add_automatic_cache_key(
         &mut upstream_body,
         &headers,
-        s.config.server.auto_prompt_cache,
+        config.server.auto_prompt_cache,
     );
     if let Err(e) = crate::upstream::prepare_body(upstream_body.clone()) {
         return validation_error(&s, "chat", &e);
@@ -563,7 +577,7 @@ pub(super) async fn chat(
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (ws, buffered, account) = match open_upstream(&s, upstream_body, wire_id).await {
+    let (ws, buffered, account) = match open_upstream(&s, upstream_body, wire_id, "chat").await {
         Ok(result) => result,
         Err(e) => {
             tracing::warn!(target: "proxy", route = "chat", status = %e.status, "Upstream request could not start; token usage may be unavailable");
@@ -571,7 +585,7 @@ pub(super) async fn chat(
         }
     };
     let ws = futures_util::stream::iter(buffered.into_iter().map(Message::text).map(Ok)).chain(ws);
-    let timeout = Duration::from_millis(s.config.retry.timeout_ms);
+    let timeout = Duration::from_millis(config.retry.timeout_ms);
     if streaming {
         let state_clone = s.clone();
         let account_id = account.id.clone();
@@ -710,8 +724,9 @@ pub(super) async fn responses(
         Ok(body) => body,
         Err(e) => return validation_error(&s, "responses", &e),
     };
-    add_automatic_cache_key(&mut body, &headers, s.config.server.auto_prompt_cache);
-    let (ws, buffered, account) = match open_upstream(&s, body, wire_id).await {
+    let config = s.config.load();
+    add_automatic_cache_key(&mut body, &headers, config.server.auto_prompt_cache);
+    let (ws, buffered, account) = match open_upstream(&s, body, wire_id, "responses").await {
         Ok(result) => result,
         Err(e) => {
             tracing::warn!(target: "proxy", route = "responses", status = %e.status, "Upstream request could not start; token usage may be unavailable");
@@ -719,7 +734,7 @@ pub(super) async fn responses(
         }
     };
     let ws = futures_util::stream::iter(buffered.into_iter().map(Message::text).map(Ok)).chain(ws);
-    let timeout = Duration::from_millis(s.config.retry.timeout_ms);
+    let timeout = Duration::from_millis(config.retry.timeout_ms);
     if streaming {
         let state_clone = s.clone();
         let account_id = account.id.clone();

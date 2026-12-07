@@ -142,6 +142,41 @@ pub struct AccountView {
     pub last_used: i64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct WebAccountView {
+    pub id: String,
+    pub email: String,
+    pub enabled: bool,
+    pub status: String,
+    pub cooldown_until: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub has_refresh_token: bool,
+    pub quota_five_hour: Option<f64>,
+    pub quota_weekly: Option<f64>,
+    pub quota_primary_reset: Option<i64>,
+    pub quota_secondary_reset: Option<i64>,
+    pub quota_five_hour_not_applicable: bool,
+    pub last_used: i64,
+    pub models_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountIdentity {
+    pub id: String,
+    pub email: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MergedModelInfo {
+    pub slug: String,
+    pub display_name: String,
+    pub reasoning_levels: Vec<String>,
+    pub context_window: Option<u64>,
+    pub visibility: String,
+    pub available_accounts: usize,
+    pub accounts: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

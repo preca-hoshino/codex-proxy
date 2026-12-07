@@ -63,6 +63,13 @@ pub fn startup(config: &AppConfig, config_path: &Path, address: SocketAddr) -> S
         "  {} http://{address}/v1/responses",
         "• Responses Endpoint:  ".bright_yellow()
     );
+    if config.server.enable_web {
+        let _ = writeln!(
+            output,
+            "  {} http://{address}",
+            "• Web Management UI:   ".bright_yellow()
+        );
+    }
     let _ = writeln!(
         output,
         "  {} {}",

@@ -1,0 +1,57 @@
+# ==============================================================================
+# Codex Proxy — 多账号 Codex / OpenAI 兼容网关与 Web 控制台
+# ==============================================================================
+# 快速准备持久化目录：
+#   mkdir -p data && chown -R 65532:65532 data
+#   cp config.docker.example.toml data/config.toml
+#
+# 用法：
+#   docker compose run --rm codex-proxy --config /data/config.toml config check
+#   docker compose up -d
+#   docker compose logs -f codex-proxy
+# ==============================================================================
+
+services:
+  codex-proxy:
+    image: ghcr.io/preca-hoshino/codex-proxy:${CODEX_PROXY_TAG:-latest}
+    container_name: codex-proxy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "0.0.0.0:8318:8318"
+    networks:
+      - 1panel-network
+    # ─── 容器运行安全加固（scratch 无壳只读根文件系统 + 最小可写 /data）───
+    user: "65532:65532"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - ./data:/data:rw
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/ssl/certs:/etc/ssl/certs:ro
+      - /usr/local/share/ca-certificates:/usr/local/share/ca-certificates:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      CODEX_PROXY_API_KEY: ${CODEX_PROXY_API_KEY:-}
+      CODEX_PROXY_WEB_PASSWORD: ${CODEX_PROXY_WEB_PASSWORD:-}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  1panel-network:
+    external: true

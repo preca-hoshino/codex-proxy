@@ -5,4 +5,7 @@
 *.tmp
 /docs/
 /reports/
-/scripts/
+/scripts/__pycache__/
+/scripts/verify_*.py
+.env
+data/

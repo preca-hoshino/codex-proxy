@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Codex Proxy Console</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Login View -->
+  <section id="login-view" class="login-view hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-badge">C</div>
+        <div>
+          <h1 class="login-title">Codex Proxy</h1>
+          <p class="login-subtitle">Management Console // Authentication Required</p>
+        </div>
+      </div>
+      <form id="login-form" class="login-form">
+        <label class="field-label" for="login-password">API Key / Web Password</label>
+        <div class="password-wrap">
+          <input id="login-password" type="password" class="input" placeholder="Enter configured key or password" autocomplete="current-password" required>
+          <button type="button" id="toggle-login-visibility" class="btn-icon" title="Show/Hide Password">👁</button>
+        </div>
+        <div id="login-error" class="form-error hidden"></div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+      <div class="login-footer">
+        <span id="login-auth-hint">Protected by server credentials</span>
+        <span id="login-version">v0.2.0</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="header">
+      <div class="header-inner">
+        <div class="header-left">
+          <div class="brand-badge">C</div>
+          <h1 class="brand-title">Codex Proxy</h1>
+          <span id="app-version" class="badge badge-muted">v0.2.0</span>
+          <span id="app-transport" class="badge badge-emerald">WSS</span>
+          <span id="loopback-badge" class="badge badge-amber hidden" title="No api_key or web_password configured">LOCAL OPEN</span>
+        </div>
+
+        <div class="header-right">
+          <div class="status-pill" title="Ready / Total Accounts">
+            <span class="pulse-dot"></span>
+            <span><strong id="stat-ready-accounts">0</strong>/<span id="stat-total-accounts">0</span> ready</span>
+          </div>
+
+          <div class="divider-v"></div>
+
+          <label class="select-wrap" title="Account Rotation Strategy">
+            <select id="strategy-selector" class="select-inline">
+              <option value="round_robin">STRATEGY: ROUND ROBIN</option>
+              <option value="priority">STRATEGY: PRIORITY</option>
+            </select>
+          </label>
+
+          <button id="btn-refresh-all" class="btn btn-ghost btn-sm" title="Refresh All Quotas">
+            <span class="icon-spin-target">↻</span>
+            <span class="hide-sm">Refresh</span>
+          </button>
+
+          <button id="btn-theme" class="btn-icon" title="Cycle Theme (System / Light / Dark)">◐</button>
+          <button id="btn-settings" class="btn-icon" title="Configuration">⚙</button>
+
+          <button id="btn-add-account" class="btn btn-outline btn-sm">
+            <span class="text-emerald">+</span>
+            <span>ADD ACCOUNT</span>
+          </button>
+
+          <button id="btn-logout" class="btn btn-ghost btn-sm hidden" title="Sign Out">Logout</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Metrics Summary Strip -->
+    <section class="metrics-strip">
+      <div class="container">
+        <div class="metrics-toolbar">
+          <div class="view-tabs">
+            <button class="tab-btn active" data-view="accounts">Accounts</button>
+            <button class="tab-btn" data-view="models">Upstream Models (<span id="stat-models-count">0</span>)</button>
+          </div>
+          <button id="btn-toggle-all-metrics" class="btn-link">Expand Metrics</button>
+        </div>
+        <div id="pool-grid" class="pool-grid"></div>
+      </div>
+    </section>
+
+    <!-- Main Scrollable Content -->
+    <main class="main-content">
+      <div class="container">
+        <!-- Accounts View -->
+        <section id="view-accounts">
+          <div class="section-header">
+            <div class="section-title-group">
+              <h2 class="section-title">Active Accounts <span class="section-comment">// Details &amp; Quotas</span></h2>
+            </div>
+            <div class="section-actions">
+              <button id="btn-reset-all" class="btn btn-danger-ghost btn-xs" title="Clear all cooldowns">Reset Cooldowns</button>
+              <div class="live-indicator">
+                <span class="dot-emerald"></span>
+                <span id="last-updated">--:--:--</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Identity</th>
+                  <th>5-Hour Left</th>
+                  <th>Weekly Left</th>
+                  <th>Last Active</th>
+                  <th class="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-table-body">
+                <tr><td colspan="5" class="empty-cell">// Waiting for accounts...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Upstream Models View -->
+        <section id="view-models" class="hidden">
+          <div class="section-header">
+            <div class="section-title-group">
+              <h2 class="section-title">Upstream Available Models <span class="section-comment">// Merged Catalog</span></h2>
+            </div>
+            <div class="section-actions">
+              <button id="btn-refresh-models" class="btn btn-outline btn-xs">↻ Refresh Catalog</button>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Model ID</th>
+                  <th>Display Name</th>
+                  <th>Reasoning Tiers</th>
+                  <th>Context</th>
+                  <th>Visibility</th>
+                  <th class="text-right">Accounts</th>
+                </tr>
+              </thead>
+              <tbody id="models-table-body">
+                <tr><td colspan="6" class="empty-cell">// No cached model catalog yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Bottom Live Console -->
+    <section id="logs-panel" class="logs-panel">
+      <div id="logs-resizer" class="logs-resizer" title="Drag to resize"></div>
+      <div class="logs-header">
+        <div class="logs-header-left">
+          <span class="text-emerald font-bold">&gt;_</span>
+          <span class="logs-title">Console Output</span>
+          <div class="log-filters" id="log-filters">
+            <button class="filter-chip active" data-filter="ALL">ALL</button>
+            <button class="filter-chip" data-filter="METRICS">METRICS</button>
+            <button class="filter-chip" data-filter="QUOTA">QUOTA</button>
+            <button class="filter-chip" data-filter="PROXY">PROXY</button>
+            <button class="filter-chip" data-filter="AUTH">AUTH</button>
+          </div>
+        </div>
+        <div class="logs-header-right">
+          <button id="btn-logs-bottom" class="btn btn-ghost btn-xs hidden">↓ Bottom</button>
+          <button id="btn-logs-clear" class="btn btn-ghost btn-xs">Clear</button>
+          <button id="btn-logs-toggle" class="btn-icon btn-xs" title="Collapse/Expand">▾</button>
+        </div>
+      </div>
+      <div id="logs-content" class="logs-content"></div>
+    </section>
+  </div>
+
+  <!-- Add Account Modal -->
+  <div id="add-account-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-md">
+      <div class="modal-header">
+        <h2 class="modal-title">Add Account</h2>
+        <button class="btn-icon" data-close-modal="add-account-modal">✕</button>
+      </div>
+      <div class="modal-tabs" id="add-account-tabs">
+        <button class="modal-tab active" data-tab="oauth">OAuth Login</button>
+        <button class="modal-tab" data-tab="token">Refresh Token</button>
+        <button class="modal-tab" data-tab="import">Import auth.json</button>
+      </div>
+      <div class="modal-body">
+        <!-- Tab: OAuth -->
+        <div id="tab-oauth" class="tab-pane">
+          <p class="help-text">
+            Generates a PKCE authorization URL for OpenAI Codex. After signing in, your browser redirects to
+            <code>http://127.0.0.1:1455/auth/callback?...</code>.
+          </p>
+          <div class="oauth-actions">
+            <button type="button" id="btn-oauth-start" class="btn btn-primary btn-sm">Generate Auth URL</button>
+            <a id="oauth-open-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-outline btn-sm hidden">Open Authorization Page ↗</a>
+            <button type="button" id="btn-oauth-copy" class="btn btn-ghost btn-sm hidden">Copy URL</button>
+          </div>
+          <div id="oauth-url-box" class="code-box hidden"></div>
+          <div id="oauth-listener-hint" class="info-banner hidden"></div>
+          <div class="form-group">
+            <label class="field-label" for="oauth-callback-input">Paste Callback URL (Required for remote/Docker deployments)</label>
+            <input id="oauth-callback-input" type="text" class="input" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...">
+          </div>
+          <div id="oauth-error" class="form-error hidden"></div>
+          <div class="modal-footer-inline">
+            <button type="button" id="btn-oauth-submit" class="btn btn-primary btn-sm" disabled>Complete OAuth Login</button>
+          </div>
+        </div>
+
+        <!-- Tab: Refresh Token -->
+        <div id="tab-token" class="tab-pane hidden">
+          <p class="help-text">Exchange an existing Codex OAuth <code>refresh_token</code> for a new access credential.</p>
+          <div class="form-group">
+            <label class="field-label" for="token-input">Refresh Token</label>
+            <textarea id="token-input" rows="3" class="input" placeholder="rt_..."></textarea>
+          </div>
+          <div id="token-error" class="form-error hidden"></div>
+          <div class="modal-footer-inline">
+            <button type="button" id="btn-token-submit" class="btn btn-primary btn-sm">Add with Token</button>
+          </div>
+        </div>
+
+        <!-- Tab: Import auth.json -->
+        <div id="tab-import" class="tab-pane hidden">
+          <div class="warn-banner">
+            Warning: token rotation may invalidate credentials shared with the source Codex CLI login.
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="import-file-input">Select auth.json file</label>
+            <input id="import-file-input" type="file" accept=".json,application/json" class="input">
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="import-json-input">Or paste JSON content</label>
+            <textarea id="import-json-input" rows="5" class="input" placeholder='{"tokens":{"access_token":"...","refresh_token":"..."}}'></textarea>
+          </div>
+          <div id="import-error" class="form-error hidden"></div>
+          <div class="modal-footer-inline">
+            <button type="button" id="btn-import-submit" class="btn btn-primary btn-sm">Import Account</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Configuration Modal -->
+  <div id="config-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 class="modal-title">Configuration</h2>
+        <button class="btn-icon" data-close-modal="config-modal">✕</button>
+      </div>
+      <form id="config-form" class="modal-body">
+        <div class="cfg-section">
+          <h3 class="cfg-heading">Upstream &amp; Transport <span class="cfg-tag">Hot Reload</span></h3>
+          <div class="cfg-grid-2">
+            <div class="form-group">
+              <label class="field-label" for="cfg-transport">Upstream Transport</label>
+              <select id="cfg-transport" class="input">
+                <option value="wss">WSS (WebSocket)</option>
+                <option value="http">HTTP (SSE)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-auto-cache">Auto Prompt Cache Key</label>
+              <select id="cfg-auto-cache" class="input">
+                <option value="true">Enabled</option>
+                <option value="false">Disabled</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="cfg-proxy">Outbound Proxy URL <span class="cfg-note">(Restart required; current: <span id="cfg-proxy-current">none</span>)</span></label>
+            <div class="cfg-inline">
+              <input id="cfg-proxy" type="text" class="input" placeholder="http://127.0.0.1:7890 or socks5://...">
+              <label class="checkbox-label"><input type="checkbox" id="cfg-clear-proxy"> Clear</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-section">
+          <h3 class="cfg-heading">Rotation &amp; Retry <span class="cfg-tag">Hot Reload</span></h3>
+          <div class="cfg-grid-2">
+            <div class="form-group">
+              <label class="field-label" for="cfg-strategy">Rotation Strategy</label>
+              <select id="cfg-strategy" class="input">
+                <option value="round_robin">round_robin</option>
+                <option value="priority">priority</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-cooldown-ms">Cooldown Duration (ms)</label>
+              <input id="cfg-cooldown-ms" type="number" min="1000" class="input">
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-max-attempts">Retry Max Attempts</label>
+              <input id="cfg-max-attempts" type="number" min="1" class="input">
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-timeout-ms">Request Timeout (ms)</label>
+              <input id="cfg-timeout-ms" type="number" min="1000" class="input">
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-section">
+          <h3 class="cfg-heading">Quota &amp; Logging</h3>
+          <div class="cfg-grid-3">
+            <div class="form-group">
+              <label class="field-label" for="cfg-refresh-ms">Quota Refresh Interval (ms)</label>
+              <input id="cfg-refresh-ms" type="number" min="5000" class="input">
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-log-level">Log Level <span class="cfg-note">(Restart)</span></label>
+              <select id="cfg-log-level" class="input">
+                <option value="error">error</option>
+                <option value="warn">warn</option>
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+                <option value="trace">trace</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-redact">Redact Secrets in Wire Logs</label>
+              <select id="cfg-redact" class="input">
+                <option value="false">false</option>
+                <option value="true">true</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="cfg-section">
+          <h3 class="cfg-heading">Security &amp; Server</h3>
+          <div class="cfg-readonly-bar">
+            <span>Listen: <strong id="cfg-listen-ro">-</strong></span>
+            <span>Accounts: <strong id="cfg-accounts-ro">-</strong></span>
+            <span>API Key: <strong id="cfg-apikey-ro">-</strong></span>
+            <span>Web Password: <strong id="cfg-webpw-ro">-</strong></span>
+          </div>
+          <div class="cfg-grid-2">
+            <div class="form-group">
+              <label class="field-label" for="cfg-api-key">Rotate API Key (leave empty to keep)</label>
+              <input id="cfg-api-key" type="password" class="input" placeholder="New Bearer API Key">
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="cfg-web-password">Set / Change Web Password</label>
+              <div class="cfg-inline">
+                <input id="cfg-web-password" type="password" class="input" placeholder="Optional dedicated Web password">
+                <label class="checkbox-label"><input type="checkbox" id="cfg-clear-webpw"> Clear</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="config-error" class="form-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="config-modal">Cancel</button>
+          <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

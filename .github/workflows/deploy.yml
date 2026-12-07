@@ -11,43 +11,66 @@ on:
         required: false
         default: ""
 
+concurrency:
+  group: deploy-server-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    name: Deploy Release to Server
+    name: Deploy Release to JP-HND-01
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.head_branch == 'main' && vars.ENABLE_AUTO_DEPLOY == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout templates
+      - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 50
 
-      - name: Download release binary & verify SHA256
+      - name: Prepare deployment payload
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_OS: ${{ vars.DEPLOY_TARGET_OS || 'linux-x64' }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          WORKFLOW_COMMIT: ${{ github.event.workflow_run.head_sha || '' }}
+          WORKFLOW_RUN_NUMBER: ${{ github.event.workflow_run.run_number || '' }}
         run: |
-          mkdir -p deploy_pkg
+          mkdir -p deploy_pkg/examples
           if [ -n "${INPUT_TAG}" ]; then
             TAG="${INPUT_TAG}"
+          elif [ -n "${WORKFLOW_COMMIT}" ] && [ -n "${WORKFLOW_RUN_NUMBER}" ]; then
+            SHORT_SHA="${WORKFLOW_COMMIT:0:6}"
+            SUFFIX="-b${WORKFLOW_RUN_NUMBER}-${SHORT_SHA}"
+            RELEASES=$(gh release list --repo "${{ github.repository }}" --limit 100 --json tagName)
+            TAG=$(printf '%s' "${RELEASES}" | jq -r --arg suffix "${SUFFIX}" '[.[] | select(.tagName | endswith($suffix))][0].tagName // empty')
+            if [ -z "${TAG}" ]; then
+              echo "No release tag found for successful CI run ${WORKFLOW_RUN_NUMBER} (${WORKFLOW_COMMIT})." >&2
+              exit 1
+            fi
           else
-            TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName')
+            TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+            if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
+              echo "No GitHub Release found; cannot resolve a deployable commit." >&2
+              exit 1
+            fi
           fi
-          if [ -z "${TAG}" ]; then
-            echo "No release found to deploy" >&2
+
+          git fetch --force --tags --depth=50 origin
+          TAG_COMMIT=$(git rev-parse --verify "${TAG}^{commit}")
+          if [ -n "${WORKFLOW_COMMIT}" ] && [ "${TAG_COMMIT}" != "${WORKFLOW_COMMIT}" ]; then
+            echo "Release ${TAG} points to ${TAG_COMMIT}, not CI commit ${WORKFLOW_COMMIT}. Refusing to deploy a mismatched image." >&2
             exit 1
           fi
-          echo "Deploying release tag: ${TAG}"
-          gh release download "${TAG}" \
-            --repo "${{ github.repository }}" \
-            --pattern "codex-proxy-${TARGET_OS}*" \
-            --pattern "${TARGET_OS}.sha256" \
-            --dir deploy_pkg
-          (cd deploy_pkg && sha256sum -c "${TARGET_OS}.sha256" --ignore-missing)
-          cp config.example.toml deploy_pkg/config.example.toml
+          TARGET_COMMIT="${WORKFLOW_COMMIT:-${TAG_COMMIT}}"
+          echo "DEPLOY_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "DEPLOY_COMMIT=${TARGET_COMMIT}" >> "$GITHUB_ENV"
+          echo "Deploying release tag: ${TAG} (commit ${TARGET_COMMIT})"
 
-      - name: Atomic SSH Deploy with Health Probe & Automatic Rollback
+          cp compose.yaml deploy_pkg/examples/compose.example.yaml
+          cp config.docker.example.toml deploy_pkg/examples/config.docker.example.toml
+          cp config.example.toml deploy_pkg/examples/config.example.toml
+
+      - name: Atomic Docker Compose Deploy with Health Probe & Rollback
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
@@ -57,10 +80,12 @@ jobs:
           DEPLOY_JUMP_USER: ${{ secrets.DEPLOY_JUMP_USER || 'root' }}
           DEPLOY_JUMP_PORT: ${{ secrets.DEPLOY_JUMP_PORT || '22' }}
           DEPLOY_JUMP_KEY: ${{ secrets.DEPLOY_JUMP_KEY }}
-          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/codex-proxy' }}
-          DEPLOY_SERVICE_NAME: ${{ vars.DEPLOY_SERVICE_NAME || 'codex-proxy.service' }}
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/docker/codex-proxy' }}
           DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL || 'http://127.0.0.1:8318/healthz' }}
-          TARGET_OS: ${{ vars.DEPLOY_TARGET_OS || 'linux-x64' }}
+          DEPLOY_TAG: ${{ env.DEPLOY_TAG }}
+          DEPLOY_COMMIT: ${{ env.DEPLOY_COMMIT }}
+          CR_PAT: ${{ secrets.GHCR_TOKEN || '' }}
+          CR_USER: ${{ github.actor }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
@@ -69,15 +94,17 @@ jobs:
           {
             echo "Host *"
             echo "  StrictHostKeyChecking no"
+            echo "  UserKnownHostsFile /dev/null"
             echo "  ServerAliveInterval 15"
             echo "  ServerAliveCountMax 6"
             echo "  TCPKeepAlive yes"
+            echo "  ConnectTimeout 30"
+            echo "  ConnectionAttempts 5"
           } > ~/.ssh/config
 
           if [ -n "${DEPLOY_JUMP_HOST:-}" ]; then
             printf '%s\n' "$DEPLOY_JUMP_KEY" > ~/.ssh/jump_key
             chmod 600 ~/.ssh/jump_key
-
             {
               echo "Host jumphost"
               echo "  HostName ${DEPLOY_JUMP_HOST}"
@@ -103,52 +130,138 @@ jobs:
           fi
           chmod 600 ~/.ssh/config
 
-          ssh target "mkdir -p '${DEPLOY_DIR}'"
+          retry_cmd() {
+            local max_attempts=5
+            local delay=5
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                echo "Command failed after ${max_attempts} attempts: $*" >&2
+                return 1
+              fi
+              echo "Command failed (attempt ${attempt}/${max_attempts}); retrying in ${delay}s: $*" >&2
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
 
-          scp -C \
-            "deploy_pkg/codex-proxy-${TARGET_OS}" \
-            "deploy_pkg/config.example.toml" \
-            "target:${DEPLOY_DIR}/"
+          retry_cmd ssh target "mkdir -p '${DEPLOY_DIR}/examples'"
+          retry_cmd scp -r -C deploy_pkg/examples/* "target:${DEPLOY_DIR}/examples/"
 
-          ssh target bash -s -- "${DEPLOY_DIR}" "${TARGET_OS}" "${DEPLOY_SERVICE_NAME}" "${DEPLOY_HEALTH_URL}" << 'EOS'
+          if [ -n "${CR_PAT}" ]; then
+            printf '%s\n' "${CR_PAT}" | retry_cmd ssh target \
+              "docker login ghcr.io -u '${CR_USER}' --password-stdin >/dev/null 2>&1" || true
+          fi
+
+          ssh target bash -s -- "${DEPLOY_DIR}" "${DEPLOY_TAG}" "${DEPLOY_HEALTH_URL}" "${DEPLOY_COMMIT}" << 'EOS'
             set -euo pipefail
             DEPLOY_DIR="$1"
-            TARGET_OS="$2"
-            DEPLOY_SERVICE_NAME="$3"
-            DEPLOY_HEALTH_URL="$4"
-
-            if [ "$(id -u)" -eq 0 ]; then
-              SYSTEMCTL="systemctl"
-            else
-              SYSTEMCTL="sudo systemctl"
-            fi
+            TARGET_TAG="$2"
+            DEPLOY_HEALTH_URL="$3"
+            EXPECTED_COMMIT="$4"
 
             cd "${DEPLOY_DIR}"
-            mv "codex-proxy-${TARGET_OS}" codex-proxy.new
-            chmod +x codex-proxy.new
 
-            ${SYSTEMCTL} stop "${DEPLOY_SERVICE_NAME}" || true
-            if [ -f codex-proxy ]; then
-              cp -f codex-proxy codex-proxy.prev
+            COMPOSE_FILE="docker-compose.yml"
+            if [ ! -f "${COMPOSE_FILE}" ]; then
+              if [ -f "compose.yaml" ]; then
+                COMPOSE_FILE="compose.yaml"
+              else
+                echo "Missing docker-compose.yml or compose.yaml in ${DEPLOY_DIR}" >&2
+                exit 1
+              fi
             fi
-            mv -f codex-proxy.new codex-proxy
-            ln -sf "${DEPLOY_DIR}/codex-proxy" /usr/local/bin/codex-proxy
-            ${SYSTEMCTL} start "${DEPLOY_SERVICE_NAME}"
 
-            for i in $(seq 1 10); do
-              if curl -fsS "${DEPLOY_HEALTH_URL}" >/dev/null 2>&1; then
-                echo "Health check succeeded on attempt ${i}"
-                exit 0
+            PREV_TAG="latest"
+            if [ -f .env ]; then
+              PREV_TAG=$(grep -E '^CODEX_PROXY_TAG=' .env | tail -n 1 | cut -d= -f2- || echo "latest")
+              [ -z "${PREV_TAG}" ] && PREV_TAG="latest"
+            fi
+            echo "Current active tag: ${PREV_TAG}, target tag: ${TARGET_TAG}"
+
+            set_tag() {
+              local tag="$1"
+              touch .env
+              if grep -qE '^CODEX_PROXY_TAG=' .env; then
+                sed -i "s#^CODEX_PROXY_TAG=.*#CODEX_PROXY_TAG=${tag}#" .env
+              else
+                echo "CODEX_PROXY_TAG=${tag}" >> .env
+              fi
+            }
+
+            IMAGE_REF=$(CODEX_PROXY_TAG="${TARGET_TAG}" docker compose -f "${COMPOSE_FILE}" config --images | head -n 1)
+            if [ -z "${IMAGE_REF}" ]; then
+              echo "Could not resolve image for tag ${TARGET_TAG}." >&2
+              exit 1
+            fi
+
+            echo "Pulling image ${IMAGE_REF}..."
+            if ! CODEX_PROXY_TAG="${TARGET_TAG}" timeout 180s docker compose -f "${COMPOSE_FILE}" pull codex-proxy; then
+              echo "Failed to pull ${IMAGE_REF}; keeping current running container (${PREV_TAG})." >&2
+              exit 1
+            fi
+
+            ACTUAL_IMAGE_COMMIT=$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${IMAGE_REF}" 2>/dev/null || true)
+            if [ "${ACTUAL_IMAGE_COMMIT}" != "${EXPECTED_COMMIT}" ]; then
+              echo "Image revision mismatch: expected ${EXPECTED_COMMIT}, got ${ACTUAL_IMAGE_COMMIT:-<missing>}" >&2
+              exit 1
+            fi
+            echo "Image revision verified: ${ACTUAL_IMAGE_COMMIT}"
+
+            set_tag "${TARGET_TAG}"
+
+            UP_SUCCESS=false
+            for up_attempt in 1 2 3; do
+              if docker compose -f "${COMPOSE_FILE}" up -d --remove-orphans codex-proxy; then
+                UP_SUCCESS=true
+                break
+              fi
+              echo "docker compose up -d failed (attempt ${up_attempt}/3); retrying in 5s..." >&2
+              sleep 5
+            done
+
+            if [ "$UP_SUCCESS" != "true" ]; then
+              echo "Failed to start container with tag ${TARGET_TAG}; rolling back to ${PREV_TAG}..." >&2
+              set_tag "${PREV_TAG}"
+              docker compose -f "${COMPOSE_FILE}" up -d codex-proxy || true
+              docker compose -f "${COMPOSE_FILE}" logs --tail=80 codex-proxy || true
+              exit 1
+            fi
+
+            PROBE_SUCCESS=false
+            MAX_PROBES=25
+            for i in $(seq 1 $MAX_PROBES); do
+              HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 3 --max-time 5 "${DEPLOY_HEALTH_URL}" 2>/dev/null || echo "000")
+              if [ "${HTTP_CODE}" = "200" ] || [ "${HTTP_CODE}" = "204" ]; then
+                echo "Health probe succeeded on attempt ${i}/${MAX_PROBES} (HTTP ${HTTP_CODE})"
+                PROBE_SUCCESS=true
+                break
               fi
               sleep 2
             done
 
-            echo "Health probe failed; rolling back to codex-proxy.prev" >&2
-            ${SYSTEMCTL} stop "${DEPLOY_SERVICE_NAME}" || true
-            if [ -f codex-proxy.prev ]; then
-              mv -f codex-proxy.prev codex-proxy
-              ${SYSTEMCTL} start "${DEPLOY_SERVICE_NAME}" || true
+            if [ "$PROBE_SUCCESS" = "true" ] && [ -n "${EXPECTED_COMMIT}" ]; then
+              CONTAINER_ID=$(docker compose -f "${COMPOSE_FILE}" ps -q codex-proxy | head -n 1)
+              ACTUAL_COMMIT=$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${CONTAINER_ID}" 2>/dev/null || true)
+              if [ "${ACTUAL_COMMIT}" != "${EXPECTED_COMMIT}" ]; then
+                PROBE_SUCCESS=false
+                echo "Running container revision mismatch: expected ${EXPECTED_COMMIT}, got ${ACTUAL_COMMIT:-<missing>}" >&2
+              fi
             fi
-            journalctl -u "${DEPLOY_SERVICE_NAME}" -n 50 --no-pager || true
+
+            if [ "$PROBE_SUCCESS" = "true" ]; then
+              echo "Deployment succeeded! Pruning dangling images..."
+              docker image prune -f >/dev/null 2>&1 || true
+              exit 0
+            fi
+
+            echo "Health probe or revision verification failed; rolling back to ${PREV_TAG}..." >&2
+            set_tag "${PREV_TAG}"
+            docker compose -f "${COMPOSE_FILE}" up -d codex-proxy || true
+            docker compose -f "${COMPOSE_FILE}" logs --tail=80 codex-proxy || true
             exit 1
           EOS

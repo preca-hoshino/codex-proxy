@@ -112,13 +112,13 @@ async fn fixture(replies: Vec<(StatusCode, String)>, accounts: usize) -> Fixture
         manager.add_token_response(&json!({"account_id":format!("account-{n}"),"access_token":format!("test-token-{n}")})).await.unwrap();
     }
     let (logs, _) = broadcast::channel(16);
-    let state = Arc::new(AppState {
-        accounts: manager,
-        config: Arc::new(config),
-        upstream_http_client: reqwest::Client::new(),
+    let state = Arc::new(AppState::for_test(
+        manager,
+        Arc::new(config),
+        reqwest::Client::new(),
         logs,
-        test_upstream_url: Some(format!("http://{address}/responses")),
-    });
+        Some(format!("http://{address}/responses")),
+    ));
     Fixture {
         _dir: dir,
         state,
@@ -422,13 +422,13 @@ async fn timed_fixture(idle_gap: bool) -> (Fixture, Arc<std::sync::atomic::Atomi
         manager.add_token_response(&json!({"account_id":format!("account-{n}"),"access_token":format!("test-token-{n}")})).await.unwrap();
     }
     let (logs, _) = broadcast::channel(16);
-    let state = Arc::new(AppState {
-        accounts: manager,
-        config: Arc::new(config),
-        upstream_http_client: reqwest::Client::builder().build().unwrap(),
+    let state = Arc::new(AppState::for_test(
+        manager,
+        Arc::new(config),
+        reqwest::Client::builder().build().unwrap(),
         logs,
-        test_upstream_url: Some(format!("http://{address}/responses")),
-    });
+        Some(format!("http://{address}/responses")),
+    ));
     let mock = Mock {
         replies: Arc::new(Mutex::new(VecDeque::new())),
         requests: Arc::new(Mutex::new(Vec::new())),

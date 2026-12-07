@@ -9,37 +9,82 @@ mod proxy;
 mod upstream;
 #[cfg(test)]
 mod upstream_integration_tests;
+#[cfg(test)]
+mod web_api_tests;
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use clap::{CommandFactory, Parser};
 use cli::{AccountCommand, Cli, Command, ConfigCommand};
 use futures_util::StreamExt;
-use proxy::server;
-use std::{sync::Arc, time::Duration};
+use proxy::{
+    auth::{OAuthSessionStore, WebAuthState},
+    events::{EventBus, ServerSseEvent},
+    server,
+};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::broadcast,
+    sync::{broadcast, Notify},
 };
 
 pub struct AppState {
     pub accounts: Arc<account::AccountManager>,
-    pub config: Arc<config::AppConfig>,
+    pub config: Arc<ArcSwap<config::AppConfig>>,
+    pub config_path: PathBuf,
+    pub http_client: reqwest::Client,
     pub upstream_http_client: reqwest::Client,
+    pub events: Arc<EventBus>,
+    pub auth: Arc<WebAuthState>,
+    pub oauth: Arc<OAuthSessionStore>,
+    pub quota_notify: Arc<Notify>,
     #[cfg(test)]
     pub test_upstream_url: Option<String>,
     pub logs: broadcast::Sender<String>,
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub fn for_test(
+        accounts: Arc<account::AccountManager>,
+        config: Arc<config::AppConfig>,
+        upstream_http_client: reqwest::Client,
+        logs: broadcast::Sender<String>,
+        test_upstream_url: Option<String>,
+    ) -> Self {
+        Self {
+            accounts,
+            config: Arc::new(ArcSwap::from_pointee((*config).clone())),
+            config_path: PathBuf::from("config.toml"),
+            http_client: upstream_http_client.clone(),
+            upstream_http_client,
+            events: Arc::new(EventBus::new()),
+            auth: Arc::new(WebAuthState::new()),
+            oauth: Arc::new(OAuthSessionStore::new()),
+            quota_notify: Arc::new(Notify::new()),
+            test_upstream_url,
+            logs,
+        }
+    }
+
     pub fn refresh_account_quota_now(&self, account_id: String) {
         let accounts = self.accounts.clone();
         let logs = self.logs.clone();
+        let events = self.events.clone();
+        let config = self.config.clone();
         tokio::spawn(async move {
             match accounts.refresh(Some(&account_id)).await {
                 Ok(()) => {
                     if let Some(view) = accounts.account_view(&account_id).await {
                         let _ = logs.send(console::quota_summary(&view));
                     }
+                    let list = accounts.list_web().await;
+                    let cfg = config.load();
+                    events.emit(ServerSseEvent::Update(serde_json::json!({
+                        "accounts": list,
+                        "strategy": accounts.strategy(),
+                        "upstream_transport": cfg.server.upstream_transport,
+                    })));
                 }
                 Err(err) => {
                     let _ = logs.send(format!("Quota refresh: {err}"));
@@ -135,6 +180,7 @@ async fn main() -> Result<()> {
         accounts,
         upstream_transport,
         log_redact_secrets,
+        enable_web,
     }) = &cli.command
     {
         if let Some(host) = host {
@@ -152,6 +198,9 @@ async fn main() -> Result<()> {
         if let Some(redact) = log_redact_secrets {
             loaded.server.log_redact_secrets = *redact;
         }
+        if let Some(web) = enable_web {
+            loaded.server.enable_web = *web;
+        }
         loaded.validate()?;
     } else {
         loaded.validate()?;
@@ -166,13 +215,16 @@ async fn main() -> Result<()> {
         }) => loaded.server.accounts_file = path.clone(),
         _ => {}
     }
-    let config = Arc::new(loaded);
+    let config_arc = Arc::new(loaded);
     if let Some(Command::Config { action, .. }) = &cli.command {
         match action {
             ConfigCommand::Show => {
-                let mut redacted = (*config).clone();
+                let mut redacted = (*config_arc).clone();
                 if redacted.server.api_key.is_some() {
                     redacted.server.api_key = Some("[redacted]".into());
+                }
+                if redacted.server.web_password.is_some() {
+                    redacted.server.web_password = Some("[redacted]".into());
                 }
                 if redacted.server.proxy.is_some() {
                     redacted.server.proxy = Some("[configured]".into());
@@ -190,11 +242,11 @@ async fn main() -> Result<()> {
     if let Some(Command::Test { model, stream }) = &cli.command {
         let url = format!(
             "http://{}:{}/v1/chat/completions",
-            config.server.host, config.server.port
+            config_arc.server.host, config_arc.server.port
         );
-        let client = http_client(&config)?;
+        let client = http_client(&config_arc)?;
         let mut req=client.post(url).json(&serde_json::json!({"model":model,"messages":[{"role":"user","content":"Reply with OK."}],"stream":stream}));
-        if let Some(key) = &config.server.api_key {
+        if let Some(key) = &config_arc.server.api_key {
             req = req.bearer_auth(key);
         }
         let response = req.send().await?.error_for_status()?;
@@ -226,12 +278,12 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let client = http_client(&config)?;
+    let client = http_client(&config_arc)?;
     let accounts = account::AccountManager::open_with_redaction(
-        config.server.accounts_file.clone(),
+        config_arc.server.accounts_file.clone(),
         client.clone(),
-        config.rotation.strategy.clone(),
-        config.server.log_redact_secrets,
+        config_arc.rotation.strategy.clone(),
+        config_arc.server.log_redact_secrets,
     )?;
     match cli.command {
         Some(Command::Account { action, .. }) => {
@@ -250,11 +302,11 @@ async fn main() -> Result<()> {
                 } => {
                     let value = if let Some(token) = token {
                         eprintln!("Warning: command-line tokens can be visible to other processes; browser OAuth is preferred.");
-                        upstream::refresh(&client, &token, config.server.log_redact_secrets)
+                        upstream::refresh(&client, &token, config_arc.server.log_redact_secrets)
                             .await
                             .map_err(anyhow::Error::msg)?
                     } else if use_oauth {
-                        oauth(&client, config.server.log_redact_secrets).await?
+                        oauth(&client, config_arc.server.log_redact_secrets).await?
                     } else {
                         anyhow::bail!("specify --oauth or --token")
                     };
@@ -262,7 +314,7 @@ async fn main() -> Result<()> {
                     println!("Account added");
                 }
                 AccountCommand::Login => {
-                    let value = oauth(&client, config.server.log_redact_secrets).await?;
+                    let value = oauth(&client, config_arc.server.log_redact_secrets).await?;
                     accounts.add_token_response(&value).await?;
                     println!("Account added");
                 }
@@ -336,33 +388,55 @@ async fn main() -> Result<()> {
         }
         Some(Command::Serve { .. }) => {
             let (logs, log_receiver) = broadcast::channel::<String>(256);
+            let events = Arc::new(EventBus::new());
+            let quota_notify = Arc::new(Notify::new());
             let state = Arc::new(AppState {
                 accounts,
-                config: config.clone(),
-                upstream_http_client: upstream_http_client(&config)?,
+                config: Arc::new(ArcSwap::from(config_arc.clone())),
+                config_path: config_path.clone(),
+                http_client: client.clone(),
+                upstream_http_client: upstream_http_client(&config_arc)?,
+                events: events.clone(),
+                auth: Arc::new(WebAuthState::new()),
+                oauth: Arc::new(OAuthSessionStore::new()),
+                quota_notify: quota_notify.clone(),
                 logs,
                 #[cfg(test)]
                 test_upstream_url: None,
             });
-            let listener =
-                tokio::net::TcpListener::bind((config.server.host.as_str(), config.server.port))
-                    .await
-                    .context("bind proxy")?;
+            let listener = tokio::net::TcpListener::bind((
+                config_arc.server.host.as_str(),
+                config_arc.server.port,
+            ))
+            .await
+            .context("bind proxy")?;
             println!(
                 "{}",
-                console::startup(&config, &cli.config, listener.local_addr()?)
+                console::startup(&config_arc, &cli.config, listener.local_addr()?)
             );
-            let log_printer = tokio::spawn(logger::forward(log_receiver));
+            let log_printer = tokio::spawn(logger::forward(log_receiver, Some(events.clone())));
             let profile = upstream::profile::initialize(&client).await;
             tracing::info!(target: "profile", "Codex CLI profile: {} ({})", profile.version, profile.source);
             let background = state.clone();
             let quota = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(
-                    background.config.quota.refresh_interval_ms,
-                ));
+                let mut current_interval_ms =
+                    background.config.load().quota.refresh_interval_ms.max(1000);
+                let mut interval =
+                    tokio::time::interval(Duration::from_millis(current_interval_ms));
                 let mut initial = true;
                 loop {
-                    interval.tick().await;
+                    tokio::select! {
+                        _ = interval.tick() => {}
+                        _ = background.quota_notify.notified() => {
+                            let new_ms = background.config.load().quota.refresh_interval_ms.max(1000);
+                            if new_ms != current_interval_ms {
+                                current_interval_ms = new_ms;
+                                interval = tokio::time::interval(Duration::from_millis(current_interval_ms));
+                                interval.tick().await;
+                            }
+                            continue;
+                        }
+                    }
                     if let Err(e) = background.accounts.refresh_all().await {
                         let _ = background.logs.send(format!("Quota refresh: {e}"));
                     }
@@ -370,7 +444,7 @@ async fn main() -> Result<()> {
                     if initial {
                         if accounts.is_empty() {
                             tracing::warn!(
-                                "No accounts configured. Use 'account add --oauth' to add one."
+                                "No accounts configured. Use 'account add --oauth' or Web UI to add one."
                             );
                         }
                         let mut catalogs = Vec::new();
@@ -391,23 +465,62 @@ async fn main() -> Result<()> {
                         if !catalogs.is_empty() {
                             println!("{}", console::models_for_accounts(&catalogs));
                         }
+                        let merged = background.accounts.cached_models_summary().await;
+                        background.events.emit(ServerSseEvent::Models(
+                            serde_json::json!({ "models": merged }),
+                        ));
                         initial = false;
                     }
                     for account in &accounts {
                         let _ = background.logs.send(console::quota_summary(account));
                     }
+                    let web_accounts = background.accounts.list_web().await;
+                    let cfg = background.config.load();
+                    background
+                        .events
+                        .emit(ServerSseEvent::Update(serde_json::json!({
+                            "accounts": web_accounts,
+                            "strategy": background.accounts.strategy(),
+                            "upstream_transport": cfg.server.upstream_transport,
+                        })));
                 }
             });
-            let result = axum::serve(listener, server::router(state))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await;
+            let result = axum::serve(
+                listener,
+                server::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
             quota.abort();
             log_printer.abort();
             result?;
             Ok(())
         }
         _ => unreachable!(),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }

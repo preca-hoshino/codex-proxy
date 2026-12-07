@@ -1,4 +1,15 @@
-use super::routes_openai::{chat, health, models, responses};
+use super::{
+    auth::{require_web_auth, security_headers},
+    routes_openai::{chat, health, models, responses},
+    routes_web_api::{
+        add_account_token, auth_login, auth_logout, auth_status, delete_account, disable_account,
+        enable_account, get_config, get_models_summary, get_status, import_account_json,
+        list_accounts, oauth_callback, oauth_start, oauth_status, refresh_account,
+        refresh_all_accounts, reset_account, reset_all_accounts, set_strategy, sse_handler,
+        update_config,
+    },
+    web_assets::static_handler,
+};
 use crate::{logger, AppState};
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -6,7 +17,7 @@ use axum::{
     http::header,
     middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use futures_util::StreamExt;
@@ -15,7 +26,9 @@ use std::sync::Arc;
 const MAX_LOGGED_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let config = state.config.load();
+
+    let openai_routes = Router::new()
         .route("/healthz", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
@@ -24,8 +37,47 @@ pub fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             log_downstream_traffic,
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_LOGGED_BODY_BYTES))
-        .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_LOGGED_BODY_BYTES));
+
+    let mut app = Router::new().merge(openai_routes);
+
+    if config.server.enable_web {
+        let protected_api = Router::new()
+            .route("/api/auth/logout", post(auth_logout))
+            .route("/api/status", get(get_status))
+            .route("/api/sse", get(sse_handler))
+            .route("/api/models", get(get_models_summary))
+            .route("/api/accounts", get(list_accounts))
+            .route("/api/accounts/refresh-all", post(refresh_all_accounts))
+            .route("/api/accounts/reset-all", post(reset_all_accounts))
+            .route("/api/accounts/token", post(add_account_token))
+            .route("/api/accounts/import", post(import_account_json))
+            .route("/api/accounts/{id}", delete(delete_account))
+            .route("/api/accounts/{id}/enable", post(enable_account))
+            .route("/api/accounts/{id}/disable", post(disable_account))
+            .route("/api/accounts/{id}/refresh", post(refresh_account))
+            .route("/api/accounts/{id}/reset", post(reset_account))
+            .route("/api/oauth/start", post(oauth_start))
+            .route("/api/oauth/callback", post(oauth_callback))
+            .route("/api/oauth/status/{session_id}", get(oauth_status))
+            .route("/api/config", get(get_config).post(update_config))
+            .route("/api/strategy", post(set_strategy))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                require_web_auth,
+            ));
+
+        let web_routes = Router::new()
+            .route("/api/auth/status", get(auth_status))
+            .route("/api/auth/login", post(auth_login))
+            .merge(protected_api)
+            .fallback(static_handler)
+            .layer(middleware::from_fn(security_headers));
+
+        app = app.merge(web_routes);
+    }
+
+    app.with_state(state)
 }
 
 async fn log_downstream_traffic(
@@ -37,7 +89,8 @@ async fn log_downstream_traffic(
         return next.run(request).await;
     }
     let id = logger::next_request_id();
-    let redact = state.config.server.log_redact_secrets;
+    let config = state.config.load();
+    let redact = config.server.log_redact_secrets;
     let (parts, body) = request.into_parts();
     let bytes = match to_bytes(body, MAX_LOGGED_BODY_BYTES).await {
         Ok(bytes) => bytes,

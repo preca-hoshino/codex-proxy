@@ -1,0 +1,15 @@
+/target
+.git
+.github
+/accounts.json
+/*.lockfile
+/config.toml
+.env
+data
+docs
+reports
+scripts
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

@@ -94,13 +94,13 @@ async fn call_proxy(path: &str, input: Value, events: Vec<Value>) -> (StatusCode
         .await
         .unwrap();
     let (logs, _) = broadcast::channel(16);
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::for_test(
         accounts,
-        config: Arc::new(config),
-        upstream_http_client: reqwest::Client::new(),
+        Arc::new(config),
+        reqwest::Client::new(),
         logs,
-        test_upstream_url: Some(upstream),
-    });
+        Some(upstream),
+    ));
     let request = Request::builder()
         .method("POST")
         .uri(path)

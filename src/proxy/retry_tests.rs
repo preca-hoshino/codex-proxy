@@ -80,13 +80,13 @@ async fn prepare(endpoint: String) -> (tempfile::TempDir, Arc<AppState>) {
         accounts.add_token_response(&json!({"account_id":format!("account-{n}"), "access_token":format!("test-token-{n}")})).await.unwrap();
     }
     let (logs, _) = broadcast::channel(16);
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::for_test(
         accounts,
-        config: Arc::new(config),
-        upstream_http_client: reqwest::Client::new(),
+        Arc::new(config),
+        reqwest::Client::new(),
         logs,
-        test_upstream_url: Some(endpoint),
-    });
+        Some(endpoint),
+    ));
     (dir, state)
 }
 
@@ -360,17 +360,17 @@ async fn wire_debug_logs_full_bidirectional_downstream_and_upstream_traffic() {
     });
 
     let (_dir, state) = prepare(format!("ws://{addr}/responses")).await;
-    let mut cfg = (*state.config).clone();
+    let mut cfg = (**state.config.load()).clone();
     cfg.server.api_key = Some("downstream-secret-key".into());
     cfg.server.log_level = "debug".into();
     cfg.server.log_redact_secrets = true;
-    let state = Arc::new(AppState {
-        accounts: state.accounts.clone(),
-        config: Arc::new(cfg),
-        upstream_http_client: state.upstream_http_client.clone(),
-        test_upstream_url: state.test_upstream_url.clone(),
-        logs: state.logs.clone(),
-    });
+    let state = Arc::new(AppState::for_test(
+        state.accounts.clone(),
+        Arc::new(cfg),
+        state.upstream_http_client.clone(),
+        state.logs.clone(),
+        state.test_upstream_url.clone(),
+    ));
 
     let captured = Capture::default();
     let subscriber = tracing_subscriber::registry()
@@ -442,15 +442,15 @@ async fn wire_debug_logs_full_bidirectional_downstream_and_upstream_traffic() {
     );
 
     // When log_redact_secrets = false, raw Authorization values are also logged.
-    let mut cfg_unredacted = (*state.config).clone();
+    let mut cfg_unredacted = (**state.config.load()).clone();
     cfg_unredacted.server.log_redact_secrets = false;
-    let state_unredacted = Arc::new(AppState {
-        accounts: state.accounts.clone(),
-        config: Arc::new(cfg_unredacted),
-        upstream_http_client: state.upstream_http_client.clone(),
-        test_upstream_url: state.test_upstream_url.clone(),
-        logs: state.logs.clone(),
-    });
+    let state_unredacted = Arc::new(AppState::for_test(
+        state.accounts.clone(),
+        Arc::new(cfg_unredacted),
+        state.upstream_http_client.clone(),
+        state.logs.clone(),
+        state.test_upstream_url.clone(),
+    ));
     captured.0.lock().unwrap().clear();
     let req2 = Request::builder()
         .method("GET")

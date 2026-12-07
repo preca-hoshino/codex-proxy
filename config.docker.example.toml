@@ -1,0 +1,27 @@
+[server]
+# 容器内需监听 0.0.0.0，宿主机通过 Compose ports 映射 0.0.0.0:8318
+host = "0.0.0.0"
+port = 8318
+enable_web = true
+# 容器内唯一可写持久化目录为 /data
+accounts_file = "/data/accounts.json"
+upstream_transport = "wss" # wss or http
+auto_prompt_cache = true
+log_level = "info"
+log_redact_secrets = false
+# proxy = "http://host.docker.internal:7890"
+# 非回环监听必须配置 api_key（也可通过环境变量 CODEX_PROXY_API_KEY 注入）
+api_key = "replace-with-a-long-random-key"
+# 可选：单独设置 Web 控制台登录密码（未设置时默认复用 api_key）
+# web_password = "replace-with-web-password"
+
+[rotation]
+strategy = "round_robin" # round_robin or priority
+cooldown_ms = 60000
+
+[retry]
+max_attempts = 5
+timeout_ms = 300000
+
+[quota]
+refresh_interval_ms = 300000
