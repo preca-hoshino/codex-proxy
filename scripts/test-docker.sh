@@ -78,9 +78,15 @@ timeout_ms = 300000
 [quota]
 refresh_interval_ms = 300000
 EOF
-chown -R 65532:65532 "$WORKDIR/data"
-chmod 700 "$WORKDIR/data"
-chmod 600 "$WORKDIR/data/config.toml"
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+  sudo chown -R 65532:65532 "$WORKDIR/data"
+  sudo chmod 700 "$WORKDIR/data"
+  sudo chmod 600 "$WORKDIR/data/config.toml"
+else
+  chown -R 65532:65532 "$WORKDIR/data"
+  chmod 700 "$WORKDIR/data"
+  chmod 600 "$WORKDIR/data/config.toml"
+fi
 
 echo "==> 3. Verifying CLI commands inside scratch container"
 docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true \
