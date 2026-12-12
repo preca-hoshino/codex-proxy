@@ -162,6 +162,25 @@ async fn chat_nonstream_aggregates_events() {
     assert_eq!(body["usage"]["total_tokens"], 5);
 }
 
+#[tokio::test]
+async fn gpt_6_3_astra_is_forwarded_unchanged_on_both_endpoints() {
+    let model = "gpt-6.3-astra";
+    for (path, request) in [
+        (
+            "/v1/responses",
+            json!({"model":model,"input":"Hi","stream":false}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model":model,"messages":[{"role":"user","content":"Hi"}],"stream":false}),
+        ),
+    ] {
+        let (status, body, sent) = call_proxy(path, request, completed_text()).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(sent["model"], model, "{path}");
+    }
+}
+
 async fn check_multiturn_history_with_cot_metadata(stream: bool) {
     let arguments = r#"{"query":"history lookup","cot_id":"keep-this-tool-argument","reasoning":"keep-this-business-argument"}"#;
     let tool_output = r#"{"result":"found","cot_id":"keep-this-tool-output"}"#;

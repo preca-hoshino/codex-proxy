@@ -51,6 +51,8 @@ Windows 编译产物位于 `target\release\codex-proxy.exe`。
 
 启动服务或运行 `models` 时，模型目录按模型信息合并并显示可用账号数量；不同账号的模型信息不同时分别显示。`models --json` 保留按账号分组的原始结果。
 
+代理启动时从 npm 读取 `@openai/codex` 的最新稳定版本，无法读取时使用本地 CLI 或内置版本。`gpt-6.3-astra` 可通过两个生成接口原样转发；能否调用仍取决于所选上游账号的权限。
+
 ## 配置
 
 默认读取当前目录的 `config.toml`（不存在时使用内置默认值），配置项见 [config.example.toml](config.example.toml)，修改后需重启服务。

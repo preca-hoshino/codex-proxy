@@ -4,7 +4,8 @@ use serde::Deserialize;
 use tokio::{process::Command, sync::OnceCell, time::timeout};
 
 pub const ORIGINATOR: &str = "codex_cli_rs";
-const FALLBACK_VERSION: &str = "0.164.0";
+// Stable Codex release with GPT-6.3 Astra in its bundled catalog.
+const FALLBACK_VERSION: &str = "0.177.3";
 const RELEASE_URL: &str = "https://registry.npmjs.org/@openai%2Fcodex/latest";
 const MAX_RELEASE_BYTES: usize = 256 * 1024;
 const PLATFORMS: [&str; 6] = [
