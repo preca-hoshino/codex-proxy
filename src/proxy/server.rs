@@ -36,8 +36,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             log_downstream_traffic,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_LOGGED_BODY_BYTES));
+        ));
 
     let mut app = Router::new().merge(openai_routes);
 
@@ -77,7 +76,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         app = app.merge(web_routes);
     }
 
-    app.with_state(state)
+    app.layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state)
 }
 
 async fn log_downstream_traffic(
@@ -92,18 +92,18 @@ async fn log_downstream_traffic(
     let config = state.config.load();
     let redact = config.server.log_redact_secrets;
     let (parts, body) = request.into_parts();
-    let bytes = match to_bytes(body, MAX_LOGGED_BODY_BYTES).await {
+    let bytes = match to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) => {
             tracing::debug!(
                 target: "wire",
                 id = id,
-                "DOWNSTREAM -> {} {} headers={} body=<exceeds limit>",
+                "DOWNSTREAM -> {} {} headers={} body=<read failed: {err}>",
                 parts.method,
                 parts.uri,
                 logger::format_axum_headers(&parts.headers, redact),
             );
-            return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response_with_empty();
+            return axum::http::StatusCode::BAD_REQUEST.into_response_with_empty();
         }
     };
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
@@ -117,7 +117,7 @@ async fn log_downstream_traffic(
             request.method(),
             request.uri(),
             header_str,
-            format_body(&bytes)
+            format_logged_body(&bytes, false, redact)
         );
     }
     let response = next.run(request).await;
@@ -164,30 +164,25 @@ async fn log_downstream_traffic(
         };
         Response::from_parts(parts, Body::from_stream(stream))
     } else {
-        let collected = match to_bytes(body, MAX_LOGGED_BODY_BYTES).await {
+        let collected = match to_bytes(body, usize::MAX).await {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(err) => {
                 tracing::debug!(
                     target: "wire",
                     id = id,
-                    "DOWNSTREAM <- HTTP {} headers={} body=<exceeds limit>",
+                    "DOWNSTREAM <- HTTP {} headers={} body=<read failed: {err}>",
                     parts.status,
                     logger::format_axum_headers(&parts.headers, redact)
                 );
                 return Response::from_parts(parts, Body::empty());
             }
         };
-        let body_text = format_body(&collected);
-        let body_text = if parts
+        let is_json = parts
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("json"))
-        {
-            logger::redact_json_str(&body_text, redact)
-        } else {
-            body_text
-        };
+            .is_some_and(|v| v.contains("json"));
+        let body_text = format_logged_body(&collected, is_json, redact);
         tracing::debug!(
             target: "wire",
             id = id,
@@ -206,6 +201,22 @@ trait EmptyStatusExt {
 impl EmptyStatusExt for axum::http::StatusCode {
     fn into_response_with_empty(self) -> Response {
         axum::response::IntoResponse::into_response(self)
+    }
+}
+
+fn format_logged_body(bytes: &[u8], redact_json: bool, redact_secrets: bool) -> String {
+    if bytes.len() > MAX_LOGGED_BODY_BYTES {
+        return format!(
+            "<{} bytes, exceeds wire log limit of {} bytes>",
+            bytes.len(),
+            MAX_LOGGED_BODY_BYTES
+        );
+    }
+    let text = format_body(bytes);
+    if redact_json {
+        logger::redact_json_str(&text, redact_secrets)
+    } else {
+        text
     }
 }
 

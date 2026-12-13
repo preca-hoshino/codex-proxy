@@ -94,6 +94,7 @@ async fn fixture(replies: Vec<(StatusCode, String)>, accounts: usize) -> Fixture
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/responses", post(upstream))
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(mock.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
@@ -487,5 +488,33 @@ async fn http_timed_idle_stream_is_interrupted_without_replay_or_done() {
             "{body}"
         );
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn large_request_bodies_exceeding_8mib_are_accepted() {
+    let oversized_text = "x".repeat(9 * 1024 * 1024);
+    for route in ["/v1/chat/completions", "/v1/responses"] {
+        let events = [
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"ok"}),
+            json!({"type":"response.completed","response":{"id":"resp_large","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+        ];
+        let test = fixture(vec![(StatusCode::OK, sse(&events, true))], 1).await;
+        let payload = if route.contains("chat") {
+            json!({"model":"test-model","messages":[{"role":"user","content":oversized_text}]})
+        } else {
+            json!({"model":"test-model","input":oversized_text})
+        };
+        let request = Request::builder()
+            .method("POST")
+            .uri(route)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let response = server::router(test.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
     }
 }

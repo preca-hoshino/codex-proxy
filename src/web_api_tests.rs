@@ -402,3 +402,33 @@ async fn static_assets_and_api_404_isolation() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn web_api_accepts_request_bodies_larger_than_2mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(&dir, Some("secret-key"), None);
+    let app = server::router(state);
+    let large_padding = "a".repeat(3 * 1024 * 1024);
+
+    let res = app
+        .oneshot(
+            Request::post("/api/accounts/import")
+                .header("authorization", "Bearer secret-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "tokens": {
+                            "account_id": "acc-large-1",
+                            "access_token": "large-access",
+                            "refresh_token": "large-refresh"
+                        },
+                        "note": large_padding
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
